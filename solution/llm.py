@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
+from queue import Empty, Queue
 import threading
 import time
 from typing import Callable, TypeVar
@@ -161,6 +162,33 @@ class GroqLLM:
         text = (str(body or "") + " " + str(exc)).casefold()
         return "generated json does not match the expected schema" in text or "failed_generation" in text
 
+    @staticmethod
+    def _create_before_deadline(client, request: dict, deadline: float | None):
+        """Bound a blocking SDK call even if its transport timeout returns late."""
+        if deadline is None:
+            return client.chat.completions.create(**request)
+        remaining = deadline - time.monotonic() - 0.05
+        if remaining <= 0:
+            raise TimeoutError("LLM deadline expired")
+        result: Queue = Queue(maxsize=1)
+
+        def invoke() -> None:
+            try:
+                result.put((True, client.chat.completions.create(**request)))
+            except BaseException as exc:
+                result.put((False, exc))
+
+        threading.Thread(target=invoke, daemon=True, name="groq-request").start()
+        try:
+            succeeded, payload = result.get(timeout=remaining)
+        except Empty as exc:
+            raise TimeoutError("LLM deadline expired") from exc
+        if not succeeded:
+            raise payload
+        if time.monotonic() >= deadline:
+            raise TimeoutError("LLM deadline expired")
+        return payload
+
     def complete(self, *, stage: str, system_prompt: str, user_prompt: str,
                  response_model: type[T], deadline: float | None = None,
                  response_repair: Callable[[object], object] | None = None) -> T:
@@ -186,7 +214,7 @@ class GroqLLM:
             try:
                 attempts += 1
                 client = self.client.with_options(timeout=timeout) if hasattr(self.client, "with_options") else self.client
-                response = client.chat.completions.create(
+                request = dict(
                     model=self.settings.model_name,
                     messages=[{"role": "system", "content": system_prompt},
                               {"role": "user", "content": user_prompt}],
@@ -199,6 +227,7 @@ class GroqLLM:
                         "schema": strict_json_schema(response_model),
                     }},
                 )
+                response = self._create_before_deadline(client, request, deadline)
                 self._account(response)
                 content = response.choices[0].message.content
                 if not content:

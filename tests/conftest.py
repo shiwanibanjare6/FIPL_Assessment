@@ -47,7 +47,9 @@ class FakeLLM:
         self.output_tokens += 10
         if stage == "triage":
             return TriageOutput(solvable_by_ai=self.solvable, reason="A routine ERP support request.",
-                                is_clear=self.is_clear, missing_information=[] if self.is_clear else ["record ID"],
+                                is_clear=self.is_clear,
+                                missing_information=[] if self.is_clear else ["screen or task", "exact error message",
+                                                                            "record number", "reproduction steps"],
                                 suggested_rewrite=None, module="other",
                                 issues=[TriageIssue(summary="reported issue", search_query="general support issue")])
         payload = self.parse_prompt(user_prompt)

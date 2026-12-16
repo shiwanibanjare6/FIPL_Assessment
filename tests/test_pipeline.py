@@ -6,7 +6,8 @@ import time
 
 from solution.kb import load_documents
 from solution.models import Ticket, TriageIssue, TriageOutput
-from solution.pipeline import TicketPipeline
+from solution.pipeline import (TICKET_DEADLINE_SECONDS, TicketPipeline,
+                               _has_specific_error_symptom, _is_explicitly_out_of_scope)
 from solution import pipeline as pipeline_module
 from solution.rules import TECHNICAL_CLIENT_SUMMARY
 from conftest import FakeLLM, FakeSearch
@@ -106,13 +107,63 @@ def test_unexpected_internal_failure_uses_safe_fallback_code(monkeypatch):
 def test_vague_ticket_requests_actionable_details_and_howto_unsure_avoids_cause():
     vague = {"ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
              "client_id": "C-TEST", "subject": "It is not working", "description": "It is not working."}
-    llm = FakeLLM(verdict="unrelated", is_clear=False)
+    llm = FakeLLM(verdict="unrelated", is_clear=False, solvable=False)
     result = TicketPipeline(FakeSearch([]), llm, str(PAST)).process(vague)
     details = " ".join(result.clarity.missing_information).casefold()
-    for expected in ("screen or task", "exact error message", "record number", "steps to reproduce"):
+    for expected in ("screen or task", "exact error message", "record number", "reproduction steps"):
         assert expected in details
     assert "subject" not in details and "description" not in details
     assert "cause" not in result.solution.summary.casefold()
+    assert result.solvable_by_ai.value is True
+    assert "normal ERP support request" in result.solvable_by_ai.reason
+
+
+def test_out_of_scope_requests_are_the_only_deterministic_unsolvable_categories():
+    examples = [
+        ("Please arrange user training.", "ERP training session for new users."),
+        ("Build a new planning dashboard.", "We need a new report screen."),
+        ("Move our data from the old system.", "Migrate historical records."),
+        ("We have no webshop connection yet.", "Please set up a new integration."),
+        ("Quote the price for 30 user licences.", "What is the subscription cost?"),
+        ("Our office VPN will not connect.", "The scanner hardware produces random symbols."),
+    ]
+    for subject, description in examples:
+        ticket = Ticket.model_validate({"ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z",
+                                        "client_id": "C-TEST", "subject": subject, "description": description})
+        assert _is_explicitly_out_of_scope(ticket)
+
+
+def test_specific_error_code_and_symptom_is_clear_without_a_screenshot():
+    ticket = Ticket.model_validate({"ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z",
+                                    "client_id": "C-TEST", "subject": "E-invoice rejected",
+                                    "description": "Government invoice number is missing; token service stopped. "
+                                                   "The error is SAL-EINV-401."})
+    assert _has_specific_error_symptom(ticket)
+
+
+def test_first_main_module_cues_and_total_deadline_are_in_triage_prompt():
+    pipeline = TicketPipeline(FakeSearch([]), FakeLLM(), str(PAST))
+    for phrase in ("Finance keeps track of money", "Inventory tells us how much stock", "Procurement is the buying part",
+                   "HR keeps employee details", "Sales records what a customer orders",
+                   "government invoice number"):
+        assert phrase.casefold() in pipeline.module_context.casefold()
+    from solution.prompts import TRIAGE_SYSTEM
+    assert "first or main problem" in TRIAGE_SYSTEM
+    assert TICKET_DEADLINE_SECONDS < 15
+
+
+def test_unknown_module_uses_first_problem_error_code_as_main_module_signal():
+    prediction = TicketPipeline(FakeSearch([]), FakeLLM(), str(PAST)).process({
+        "ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z", "client_id": "C-TEST",
+        "subject": "Two problems", "description": "Bill refuses to post FIN-AP-217. "
+                     "Separately the stock value run stopped INV-VAL-900."})
+    assert prediction.classification.module == "finance"
+
+
+def test_useful_model_missing_details_are_not_padded_with_generic_items():
+    from solution.rules import useful_missing_information
+    assert useful_missing_information(["Exact error shown on the bill", "Current bill status"]) == [
+        "Exact error shown on the bill", "Current bill status"]
 
 
 def test_judge_prompt_caps_candidates_per_issue_and_globally_preserves_public_text():

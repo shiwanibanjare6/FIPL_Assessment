@@ -14,9 +14,11 @@ _GENERIC_FIELDS = {"subject", "description", "input", "input fields", "attachmen
 
 
 def useful_missing_information(items: list[str]) -> list[str]:
-    """Replace generic form-field labels and ensure actionable clarification prompts."""
-    selected = [item.strip() for item in items if item.strip() and item.strip().casefold() not in _GENERIC_FIELDS]
-    return list(dict.fromkeys(selected + USEFUL_DETAILS))
+    """Keep useful model requests; use a concrete default only when none were supplied."""
+    selected = [item.strip() for item in items
+                if item.strip() and item.strip().casefold() not in _GENERIC_FIELDS
+                and not any(term in item.casefold() for term in ("subject", "description", "input field", "attachment field"))]
+    return list(dict.fromkeys(selected)) if selected else list(USEFUL_DETAILS)
 
 
 def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list[IssueJudgement],

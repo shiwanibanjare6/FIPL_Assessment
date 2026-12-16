@@ -2,11 +2,15 @@
 
 from types import SimpleNamespace
 import json
+import time
+import threading
 import httpx
+import groq
+import pytest
 from groq import APIStatusError
 
 from solution.config import Settings
-from solution.llm import GroqLLM
+from solution.llm import GroqLLM, LLMCallError
 from solution.models import TriageIssue, TriageOutput
 
 
@@ -121,3 +125,42 @@ def test_triage_repair_truncates_unbounded_issue_fields():
     assert len(result.issues[0].summary) == 300
     assert len(result.issues[0].search_query) == 1200
     assert len(stub.calls) == 1
+
+
+def test_groq_sdk_retries_are_disabled(monkeypatch):
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    captured = {}
+
+    def fake_groq(**kwargs):
+        captured.update(kwargs)
+        return GroqStub([])
+
+    monkeypatch.setattr(groq, "Groq", fake_groq)
+    GroqLLM(settings)
+    assert captured["max_retries"] == 0
+
+
+def test_sdk_call_is_bounded_by_the_ticket_deadline():
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    finished = threading.Event()
+
+    class SlowStub(GroqStub):
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            time.sleep(0.5)
+            finished.set()
+            return _response(_triage_json(), 1, 1)
+
+    stub = SlowStub([])
+    llm = GroqLLM(settings, client=stub)
+    llm.reserve_ticket(100)
+    started = time.monotonic()
+    with pytest.raises(LLMCallError) as error:
+        llm.complete(stage="triage", system_prompt="sys", user_prompt="user",
+                     response_model=TriageOutput, deadline=started + 0.3)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.45
+    assert error.value.code == "provider_timeout"
+    assert error.value.stage == "triage"
+    assert error.value.attempts == 1
+    assert finished.wait(timeout=0.7)

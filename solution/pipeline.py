@@ -18,6 +18,47 @@ _SUPPORT_STOPWORDS = set("a an and are as at be been but by can did do does for 
                          "how i if in into is it its may me my of on or our please said she should so than "
                          "that the their them then there these they this to too up us was we were what when "
                          "where which who will with would you your".split())
+TICKET_DEADLINE_SECONDS = 14.0
+_ERROR_MODULES = {"FIN": "finance", "INV": "inventory", "SAL": "sales",
+                  "PRC": "procurement", "HR": "hr_payroll"}
+
+
+def _module_from_first_error_code(ticket_text: str) -> str | None:
+    for match in re.finditer(r"\b([A-Z]{2,4})(?:-[A-Z]{2,6})?-\d{3}\b", ticket_text, re.IGNORECASE):
+        module = _ERROR_MODULES.get(match.group(1).upper())
+        if module:
+            return module
+    return None
+
+
+def _is_explicitly_out_of_scope(ticket: Ticket) -> bool:
+    text = " ".join((ticket.subject, ticket.description, ticket.attachments_text or "")).casefold()
+    if re.search(r"\b(training|train our team|teach our users|training session|workshop)\b", text):
+        return True
+    if (re.search(r"\bnew\s+(feature|screen|report|dashboard)\b", text) or
+            re.search(r"\b(build|create|develop|add|design)\b.{0,50}\b(feature|screen|report|dashboard)\b", text)):
+        return True
+    if re.search(r"\b(data\s+migration|migrat\w*|move\s+(our\s+)?(old\s+)?data|bring\s+.{0,30}\b(records|data)\b.{0,30}\b(old|legacy)\s+system)\b", text):
+        return True
+    if re.search(r"\b(new\s+integration|integration\s+to\s+build|connect\s+(our\s+)?(webshop|web\s+shop)|no\s+connection\s+yet)\b", text):
+        return True
+    if re.search(r"\b(quote|pricing|price|cost)\b.{0,45}\b(licen[cs]e|subscription|renewal|user\s+licen[cs]es?)\b|"
+                 r"\b(licen[cs]e|subscription|renewal)\b.{0,45}\b(quote|pricing|price|cost)\b", text):
+        return True
+    return bool(re.search(r"\b(vpn|wi-?fi|router|broadband|internet\s+connection|office\s+network|"
+                          r"network\s+connection|scanner\s+hardware|broken\s+scanner|client\s+hardware)\b", text))
+
+
+def _has_specific_error_symptom(ticket: Ticket) -> bool:
+    text = " ".join((ticket.subject, ticket.description, ticket.attachments_text or ""))
+    if not re.search(r"\b[A-Z]{2,4}(?:-[A-Z]{2,6})?-\d{3}\b", text, re.IGNORECASE):
+        return False
+    without_codes = re.sub(r"\b[A-Z]{2,4}(?:-[A-Z]{2,6})?-\d{3}\b", " ", text, flags=re.IGNORECASE)
+    words = {word for word in re.findall(r"[a-z]{3,}", without_codes.casefold()) if word not in _SUPPORT_STOPWORDS}
+    symptom = re.search(r"\b(fail\w*|stopp\w*|missing|reject\w*|block\w*|double\w*|doubled|"
+                        r"cannot|unable|won't|doesn't|doesnt|wrong|blank|hang\w*|disappear\w*)\b",
+                        without_codes, re.IGNORECASE)
+    return len(words) >= 5 and symptom is not None
 
 
 def _shared_code_has_public_detail(ticket_text: str, candidate: dict[str, Any],
@@ -129,12 +170,22 @@ class TicketPipeline:
         for doc in docs:
             if doc["kind"] == "note":
                 self.source_records[doc["source_id"]] = {"kind": "note"}
-        module_summaries: dict[str, str] = {}
+        module_chunks: dict[str, list[str]] = {}
         for doc in docs:
-            if doc["kind"] == "note" and doc["source_id"] not in module_summaries:
-                # One compact, public snippet per module is enough for routing.
-                snippet = re.sub(r"\s+", " ", doc["public_text"]).strip()[:180]
-                module_summaries[doc["source_id"]] = snippet
+            if doc["kind"] == "note":
+                module_chunks.setdefault(doc["source_id"], []).append(doc["public_text"])
+        module_summaries: dict[str, str] = {}
+        for source_id, chunks in module_chunks.items():
+            duty_chunk = next((chunk for chunk in chunks if len(chunk.strip()) >= 80), " ".join(chunks))
+            sentences = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", duty_chunk).strip())
+            duties = [sentence for sentence in sentences[:2] if sentence]
+            invoice_context = [sentence for chunk in chunks
+                               for sentence in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", chunk).strip())
+                               if "government invoice number" in sentence.casefold()]
+            for sentence in invoice_context:
+                if sentence not in duties:
+                    duties.append(sentence)
+            module_summaries[source_id] = " ".join(duties)[:420]
         self.module_context = "\n".join(f"{sid}: {text}" for sid, text in module_summaries.items())
         self.error_code_re = re.compile(r"\b[A-Z]{2,4}(?:-[A-Z]{2,6})?-\d{3}\b", re.IGNORECASE)
 
@@ -225,13 +276,29 @@ class TicketPipeline:
             after = _snapshot(self.llm)
             return _fallback(ticket.ticket_id, self.settings, 0.0, before, after, "rate_limit_wait")
         started = time.monotonic()
-        deadline = started + 15.0
+        deadline = started + TICKET_DEADLINE_SECONDS
         try:
             triage = self.llm.complete(
                 stage="triage", system_prompt=TRIAGE_SYSTEM,
                 user_prompt=self._triage_prompt(ticket), response_model=TriageOutput, deadline=deadline,
                 response_repair=lambda value: _repair_triage_response(value, ticket),
             )
+            if _is_explicitly_out_of_scope(ticket):
+                triage.solvable_by_ai = False
+                triage.reason = "This request needs a human team because it is outside normal ERP support."
+            else:
+                if not triage.solvable_by_ai:
+                    triage.reason = "This is a normal ERP support request; more detail may be needed to answer it."
+                triage.solvable_by_ai = True
+                if triage.module == "other":
+                    code_module = _module_from_first_error_code(
+                        " ".join((ticket.subject, ticket.description, ticket.attachments_text or "")))
+                    if code_module:
+                        triage.module = code_module
+                if _has_specific_error_symptom(ticket):
+                    triage.is_clear = True
+                    triage.missing_information = []
+                    triage.suggested_rewrite = None
             if triage.suggested_rewrite is None and not triage.is_clear:
                 triage.suggested_rewrite = (
                     "Please describe what happened, the affected record or file, its current status, "
@@ -242,6 +309,9 @@ class TicketPipeline:
             if triage.solvable_by_ai:
                 code_text = " ".join((ticket.subject, ticket.description, ticket.attachments_text or ""))
                 for issue in triage.issues:
+                    if time.monotonic() >= deadline:
+                        raise LLMCallError("Ticket time budget expired before retrieval completed.",
+                                           stage="retrieval", attempts=0)
                     query = " ".join((issue.search_query, ticket.subject, ticket.description))
                     retrieved.append(self.search.search(query, ticket_limit=3, note_limit=2,
                                                         code_text=code_text))

@@ -8,6 +8,7 @@ import sys
 import time
 
 from .config import load_settings
+from .evaluate import run_evaluation
 from .llm import GroqLLM, UsageSnapshot
 from .models import Prediction
 from .pipeline import TicketPipeline, _fallback
@@ -122,6 +123,10 @@ def main() -> int:
     view.add_argument("--role", required=True, choices=("client", "support", "functional", "developer"))
     view.add_argument("--user", default="")
     view.add_argument("--assigned-to", default="")
+    evaluate = commands.add_parser("evaluate", help="evaluate practice tickets and write metrics")
+    evaluate.add_argument("--gold", required=True)
+    evaluate.add_argument("--out", required=True)
+    evaluate.add_argument("--index-dir", default="index")
     args = parser.parse_args()
     settings = load_settings()
     if args.command == "index":
@@ -136,6 +141,8 @@ def main() -> int:
         return _run_predict(args.input, args.output, args.index_dir)
     if args.command == "view":
         return _run_view(args.predictions, args.ticket_id, args.role, args.user, args.assigned_to)
+    if args.command == "evaluate":
+        return run_evaluation(args.gold, args.out, settings, args.index_dir)
     return 2
 
 
