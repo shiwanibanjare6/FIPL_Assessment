@@ -11,6 +11,7 @@ from .config import load_settings
 from .llm import GroqLLM, UsageSnapshot
 from .models import Prediction
 from .pipeline import TicketPipeline, _fallback
+from .privacy import PrivacyError, build_view, check_view_privacy
 from .search import HybridSearch
 from .search import build_index
 
@@ -79,6 +80,32 @@ def _run_predict(input_path: str, output_path: str, index_dir: str = "index") ->
     return 0
 
 
+def _run_view(predictions_path: str, ticket_id: str, role: str, user: str = "", assigned_to: str = "") -> int:
+    try:
+        prediction = None
+        with Path(predictions_path).open("r", encoding="utf-8") as source:
+            for line in source:
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get("ticket_id") == ticket_id:
+                    prediction = row
+                    break
+        if prediction is None:
+            print(json.dumps({"error": "unknown_ticket_id", "ticket_id": ticket_id}, ensure_ascii=False))
+            return 1
+        view = build_view(prediction, role=role, user=user, assigned_to=assigned_to)
+        assigned_developer = role == "developer" and bool(user) and bool(assigned_to) and user == assigned_to
+        if not assigned_developer:
+            check_view_privacy(view)
+        print(json.dumps(view, ensure_ascii=False, separators=(",", ":")))
+        return 0
+    except (OSError, json.JSONDecodeError):
+        print(json.dumps({"error": "invalid_predictions_file"}))
+        return 1
+    except PrivacyError:
+        print(json.dumps({"error": "view_blocked"}))
+        return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m solution")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -89,6 +116,12 @@ def main() -> int:
     predict.add_argument("--input", required=True)
     predict.add_argument("--output", required=True)
     predict.add_argument("--index-dir", default="index")
+    view = commands.add_parser("view", help="show a role-limited prediction")
+    view.add_argument("--predictions", required=True)
+    view.add_argument("--ticket-id", required=True)
+    view.add_argument("--role", required=True, choices=("client", "support", "functional", "developer"))
+    view.add_argument("--user", default="")
+    view.add_argument("--assigned-to", default="")
     args = parser.parse_args()
     settings = load_settings()
     if args.command == "index":
@@ -101,6 +134,8 @@ def main() -> int:
         return 0
     if args.command == "predict":
         return _run_predict(args.input, args.output, args.index_dir)
+    if args.command == "view":
+        return _run_view(args.predictions, args.ticket_id, args.role, args.user, args.assigned_to)
     return 2
 
 

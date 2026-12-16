@@ -37,3 +37,11 @@ def test_predict_writes_one_schema_shaped_line_after_bad_input(tmp_path, monkeyp
                          "prediction.schema.json").read_text(encoding="utf-8"))
     for row in output:
         validate(row, schema)
+
+
+def test_view_unknown_ticket_prints_json_error(tmp_path, capsys):
+    predictions = tmp_path / "predictions.jsonl"
+    predictions.write_text("{}\n", encoding="utf-8")
+    result = cli._run_view(str(predictions), "T-99999", "client")
+    assert result != 0
+    assert json.loads(capsys.readouterr().out) == {"error": "unknown_ticket_id", "ticket_id": "T-99999"}
