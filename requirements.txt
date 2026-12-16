@@ -1,0 +1,7 @@
+google-genai==1.30.0
+pydantic==2.11.7
+python-dotenv==1.1.1
+rank-bm25==0.2.2
+numpy==2.2.6
+fastembed==0.7.3
+pytest==8.4.1
