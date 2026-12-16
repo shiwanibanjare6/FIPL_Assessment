@@ -29,6 +29,10 @@ def test_predict_writes_one_schema_shaped_line_after_bad_input(tmp_path, monkeyp
     assert [row["ticket_id"] for row in output] == [ticket_id, broken_id]
     assert all(row["visibility"] == "manual" for row in output)
     assert all(row["debug"]["fallback"] for row in output)
+    for row in output:
+        requested = " ".join(row["clarity"]["missing_information"]).casefold()
+        assert all(term in requested for term in ("screen or task", "exact error message",
+                                                   "record number", "steps to reproduce"))
     schema = json.loads((cli.Path(__file__).resolve().parents[1] / "data" / "schema" /
                          "prediction.schema.json").read_text(encoding="utf-8"))
     for row in output:

@@ -8,6 +8,15 @@ from .models import (Citation, Clarity, Classification, IssueJudgement, Predicti
                      SolvableByAI, Solution, TechnicalSolution, Telemetry, TriageOutput)
 
 TECHNICAL_CLIENT_SUMMARY = "This has been sent to the technical team."
+USEFUL_DETAILS = ["screen or task", "exact error message", "affected record number",
+                  "steps to reproduce the issue"]
+_GENERIC_FIELDS = {"subject", "description", "input", "input fields", "attachments", "record", "record id"}
+
+
+def useful_missing_information(items: list[str]) -> list[str]:
+    """Replace generic form-field labels and ensure actionable clarification prompts."""
+    selected = [item.strip() for item in items if item.strip() and item.strip().casefold() not in _GENERIC_FIELDS]
+    return list(dict.fromkeys(selected + USEFUL_DETAILS))
 
 
 def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list[IssueJudgement],
@@ -18,7 +27,8 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
         return Prediction(
             ticket_id=ticket_id,
             solvable_by_ai=SolvableByAI(value=False, confidence=0.8, reason=triage.reason),
-            clarity=Clarity(is_clear=triage.is_clear, missing_information=triage.missing_information,
+            clarity=Clarity(is_clear=triage.is_clear,
+                            missing_information=useful_missing_information(triage.missing_information) if not triage.is_clear else [],
                             suggested_rewrite=triage.suggested_rewrite),
             classification=Classification(module=triage.module), requires_technical_team=False,
             visibility="manual", solution=None, technical_solution=None, citations=[],
@@ -51,16 +61,17 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
         if judgement and judgement.summary.strip():
             summary = judgement.summary.strip()
         else:
-            summary = "We are not sure of the cause yet. Support should collect the exact error, affected record, and steps to reproduce the issue."
+            summary = "We are not sure which supported steps apply yet."
         steps = list(judgement.steps) if judgement else []
         if not supporting:
-            summary = "We are not sure of the cause yet. Support should collect the exact error, affected record, current status, and steps to reproduce the issue."
+            summary = "We are not sure which supported steps apply yet."
             if not steps:
                 steps = ["Provide the exact error message and affected record.",
                          "Describe the steps to reproduce the issue and the current status."]
         elif not triage.is_clear:
             summary = "Please provide the missing information so support can confirm the right solution."
-            steps = [f"Please provide: {item}." for item in triage.missing_information] + steps
+            missing = useful_missing_information(triage.missing_information)
+            steps = [f"Please provide: {item}." for item in missing] + steps
         for row in supporting:
             citation_relevance[row["source_id"]] = max(citation_relevance.get(row["source_id"], 0.0),
                                                         float(row.get("similarity", 0.0)))
@@ -107,7 +118,8 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
     return Prediction(
         ticket_id=ticket_id,
         solvable_by_ai=SolvableByAI(value=True, confidence=0.85 if found_support else 0.65, reason=triage.reason),
-        clarity=Clarity(is_clear=triage.is_clear, missing_information=triage.missing_information,
+        clarity=Clarity(is_clear=triage.is_clear,
+                        missing_information=useful_missing_information(triage.missing_information) if not triage.is_clear else [],
                         suggested_rewrite=triage.suggested_rewrite or ("Please describe what happened, the affected record or file, its current status, and the steps that reproduce the issue." if not triage.is_clear else None)),
         classification=Classification(module=triage.module), requires_technical_team=requires_technical,
         visibility="technical_restricted" if requires_technical else "direct",

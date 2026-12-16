@@ -12,7 +12,7 @@ from .kb import load_documents, ticket_records
 from .llm import DailyLimitError, LLMCallError, UsageSnapshot
 from .models import Clarity, Classification, JudgeOutput, Prediction, SolvableByAI, Telemetry, Ticket, TriageOutput
 from .prompts import JUDGE_SYSTEM, TRIAGE_SYSTEM, untrusted_ticket_block
-from .rules import make_prediction
+from .rules import make_prediction, useful_missing_information
 
 
 def _snapshot(llm) -> UsageSnapshot:
@@ -21,13 +21,15 @@ def _snapshot(llm) -> UsageSnapshot:
 
 
 def _fallback(ticket_id: str, settings, elapsed_ms: float, before: UsageSnapshot,
-              after: UsageSnapshot, error_code: str = "processing_error") -> Prediction:
+              after: UsageSnapshot, error_code: str = "processing_error", *,
+              failure: dict[str, Any] | None = None) -> Prediction:
     return Prediction(
         ticket_id=ticket_id,
         solvable_by_ai=SolvableByAI(value=False, confidence=0.0,
                                     reason="Ticket could not be processed safely; human review is required."),
-        clarity=Clarity(is_clear=False, missing_information=["support review"],
-                        suggested_rewrite="Please describe what happened, the affected record, current status, and steps to reproduce it."),
+        clarity=Clarity(is_clear=False, missing_information=useful_missing_information([]),
+                        suggested_rewrite=("Please name the screen or task, quote the exact error message, "
+                                           "identify the affected record number, and list the steps to reproduce it.")),
         classification=Classification(module="other"), requires_technical_team=False,
         visibility="manual", solution=None, technical_solution=None, citations=[],
         similar_ticket_ids=[], confidence=0.0,
@@ -35,7 +37,7 @@ def _fallback(ticket_id: str, settings, elapsed_ms: float, before: UsageSnapshot
                             input_tokens=max(0, after.input_tokens - before.input_tokens),
                             output_tokens=max(0, after.output_tokens - before.output_tokens),
                             cost_usd=max(0.0, after.cost_usd - before.cost_usd), model=settings.model_name),
-        debug={"fallback": True, "error_code": error_code},
+        debug={"fallback": True, "error_code": error_code, **(failure or {})},
     )
 
 
@@ -55,14 +57,18 @@ class TicketPipeline:
         for doc in docs:
             if doc["kind"] == "note":
                 self.source_records[doc["source_id"]] = {"kind": "note"}
-        self.module_context = "\n".join(
-            f"{doc['source_id']}: {escape(doc['public_text'])}" for doc in docs if doc["kind"] == "note"
-        )
+        module_summaries: dict[str, str] = {}
+        for doc in docs:
+            if doc["kind"] == "note" and doc["source_id"] not in module_summaries:
+                # One compact, public snippet per module is enough for routing.
+                snippet = re.sub(r"\s+", " ", doc["public_text"]).strip()[:180]
+                module_summaries[doc["source_id"]] = snippet
+        self.module_context = "\n".join(f"{sid}: {text}" for sid, text in module_summaries.items())
         self.error_code_re = re.compile(r"\b[A-Z]{2,4}(?:-[A-Z]{2,6})?-\d{3}\b", re.IGNORECASE)
 
     def _estimate_tokens(self, ticket: Ticket) -> int:
         text_chars = len(ticket.subject) + len(ticket.description) + len(ticket.attachments_text or "")
-        return min(self.settings.llm_tpm, max(1200, 2600 + text_chars // 2))
+        return min(self.settings.llm_tpm, max(1200, 3200 + text_chars // 3))
 
     def _triage_prompt(self, ticket: Ticket) -> str:
         return (
@@ -84,9 +90,9 @@ class TicketPipeline:
                     by_id[sid] = row
             issue_ids.append(ids)
         tickets = sorted((r for r in by_id.values() if r["kind"] == "ticket"),
-                         key=lambda r: (-r.get("similarity", 0), r["source_id"]))[:5]
+                         key=lambda r: (-r.get("similarity", 0), r["source_id"]))[:1]
         notes = sorted((r for r in by_id.values() if r["kind"] == "note"),
-                       key=lambda r: (-r.get("similarity", 0), r["source_id"]))[:3]
+                       key=lambda r: (-r.get("similarity", 0), r["source_id"]))[:1]
         selected = {row["source_id"]: row for row in tickets + notes}
         issue_candidates = [[selected[sid] for sid in sorted(ids) if sid in selected] for ids in issue_ids]
         issue_payload = [{"issue_index": i, "summary": escape(issue.summary),
@@ -94,7 +100,7 @@ class TicketPipeline:
                           "candidate_ids": [row["source_id"] for row in issue_candidates[i]]}
                          for i, issue in enumerate(triage.issues)]
         candidate_payload = [{"source_id": sid, "kind": row["kind"],
-                              "public_text": escape(row["public_text"])}
+                              "public_text": escape(row["public_text"][:650 if row["kind"] == "ticket" else 500])}
                              for sid, row in sorted(selected.items())]
         payload = {"ticket": untrusted_ticket_block(ticket.model_dump()),
                    "issues": issue_payload, "candidates": candidate_payload}
@@ -172,7 +178,9 @@ class TicketPipeline:
         except LLMCallError as exc:
             after = _snapshot(self.llm)
             return _fallback(ticket.ticket_id, self.settings, (time.monotonic() - started) * 1000,
-                             before, after, exc.code)
+                             before, after, exc.code,
+                             failure={"failure_stage": exc.stage, "failure_type": exc.error_type,
+                                      "http_status": exc.status_code, "attempts": exc.attempts})
         except Exception as exc:
             after = _snapshot(self.llm)
             error_code = {
@@ -182,4 +190,5 @@ class TicketPipeline:
                 "ValueError": "internal_validation_error",
             }.get(type(exc).__name__, "processing_error")
             return _fallback(ticket.ticket_id, self.settings, (time.monotonic() - started) * 1000,
-                             before, after, error_code)
+                             before, after, error_code,
+                             failure={"failure_stage": "pipeline", "failure_type": type(exc).__name__})

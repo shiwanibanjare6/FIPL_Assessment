@@ -24,9 +24,14 @@ class DailyLimitError(RuntimeError):
 class LLMCallError(RuntimeError):
     """Safe, user-facing provider failure without request or secret contents."""
 
-    def __init__(self, message: str, code: str = "provider_error"):
+    def __init__(self, message: str, code: str = "provider_error", *, stage: str = "unknown",
+                 error_type: str = "unknown", status_code: int | None = None, attempts: int = 0):
         super().__init__(message)
         self.code = code
+        self.stage = stage
+        self.error_type = error_type
+        self.status_code = status_code
+        self.attempts = attempts
 
 
 @dataclass(frozen=True)
@@ -136,10 +141,23 @@ class GroqLLM:
             if isinstance(exc, APIConnectionError):
                 return True
             if isinstance(exc, APIStatusError):
-                return exc.status_code == 429 or exc.status_code >= 500
+                return (exc.status_code == 429 or exc.status_code >= 500 or
+                        GroqLLM._invalid_output_status(exc))
         except ImportError:
             pass
         return isinstance(exc, (TimeoutError, ValidationError, json.JSONDecodeError))
+
+    @staticmethod
+    def _invalid_output_status(exc: Exception) -> bool:
+        """Recognize Groq's documented structured-output generation 400 safely."""
+        if getattr(exc, "status_code", None) != 400:
+            return False
+        # Inspect provider text only for classification; never retain or emit it.
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            body = json.dumps(body)
+        text = (str(body or "") + " " + str(exc)).casefold()
+        return "generated json does not match the expected schema" in text or "failed_generation" in text
 
     def complete(self, *, stage: str, system_prompt: str, user_prompt: str,
                  response_model: type[T], deadline: float | None = None) -> T:
@@ -151,6 +169,7 @@ class GroqLLM:
 
         from groq import APIStatusError
         last_error: Exception | None = None
+        attempts = 0
         for attempt in range(2):
             if attempt:
                 retry_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4 + 500)
@@ -162,6 +181,7 @@ class GroqLLM:
                     break
                 timeout = min(timeout, remaining)
             try:
+                attempts += 1
                 client = self.client.with_options(timeout=timeout) if hasattr(self.client, "with_options") else self.client
                 response = client.chat.completions.create(
                     model=self.settings.model_name,
@@ -214,5 +234,8 @@ class GroqLLM:
                 code = "provider_server_error"
             else:
                 code = "provider_error"
-            raise LLMCallError("Groq request failed or returned invalid structured data.", code) from None
-        raise LLMCallError("Groq request exceeded the ticket time budget.")
+            raise LLMCallError("Groq request failed or returned invalid structured data.", code,
+                               stage=stage, error_type=type(last_error).__name__,
+                               status_code=status, attempts=attempts) from None
+        raise LLMCallError("Groq request exceeded the ticket time budget.", stage=stage,
+                           attempts=attempts)

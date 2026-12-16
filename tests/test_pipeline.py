@@ -98,5 +98,18 @@ def test_unexpected_internal_failure_uses_safe_fallback_code(monkeypatch):
     prediction = pipeline.process({
         "ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
         "client_id": "C-TEST", "subject": "Synthetic issue", "description": "Synthetic description."})
-    assert prediction.debug == {"fallback": True, "error_code": "internal_type_error"}
+    assert prediction.debug == {"fallback": True, "error_code": "internal_type_error",
+                                "failure_stage": "pipeline", "failure_type": "TypeError"}
     assert "must not be exposed" not in str(prediction.model_dump())
+
+
+def test_vague_ticket_requests_actionable_details_and_howto_unsure_avoids_cause():
+    vague = {"ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
+             "client_id": "C-TEST", "subject": "It is not working", "description": "It is not working."}
+    llm = FakeLLM(verdict="unrelated", is_clear=False)
+    result = TicketPipeline(FakeSearch([]), llm, str(PAST)).process(vague)
+    details = " ".join(result.clarity.missing_information).casefold()
+    for expected in ("screen or task", "exact error message", "record number", "steps to reproduce"):
+        assert expected in details
+    assert "subject" not in details and "description" not in details
+    assert "cause" not in result.solution.summary.casefold()

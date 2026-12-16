@@ -1,6 +1,8 @@
 """Groq client usage and retry accounting against a local SDK-shaped stub."""
 
 from types import SimpleNamespace
+import httpx
+from groq import APIStatusError
 
 from solution.config import Settings
 from solution.llm import GroqLLM
@@ -18,7 +20,10 @@ class GroqStub:
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
-        return next(self.responses)
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 def _response(content, input_tokens, output_tokens):
@@ -51,3 +56,21 @@ def test_retries_invalid_json_and_accounts_usage_from_both_attempts():
     assert request["reasoning_effort"] == "low"
     assert request["reasoning_format"] == "hidden"
     assert request["response_format"]["json_schema"]["strict"] is True
+
+
+def test_retries_groq_invalid_schema_400_once():
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(400, request=request)
+    invalid = APIStatusError(
+        "Generated JSON does not match the expected schema. Please adjust your prompt.",
+        response=response,
+        body={"error": {"message": "Generated JSON does not match the expected schema."}},
+    )
+    stub = GroqStub([invalid, _response(_triage_json(), 30, 15)])
+    llm = GroqLLM(settings, client=stub)
+    llm.reserve_ticket(100)
+    result = llm.complete(stage="triage", system_prompt="sys", user_prompt="user",
+                          response_model=TriageOutput)
+    assert result.solvable_by_ai is True
+    assert len(stub.calls) == 2
