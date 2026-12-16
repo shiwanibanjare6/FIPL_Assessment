@@ -1,0 +1,53 @@
+"""Groq client usage and retry accounting against a local SDK-shaped stub."""
+
+from types import SimpleNamespace
+
+from solution.config import Settings
+from solution.llm import GroqLLM
+from solution.models import TriageIssue, TriageOutput
+
+
+class GroqStub:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.calls = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def with_options(self, **kwargs):
+        return self
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return next(self.responses)
+
+
+def _response(content, input_tokens, output_tokens):
+    return SimpleNamespace(
+        usage=SimpleNamespace(prompt_tokens=input_tokens, completion_tokens=output_tokens),
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+    )
+
+
+def _triage_json():
+    return TriageOutput(solvable_by_ai=True, reason="Routine support request.", is_clear=True,
+                        missing_information=[], suggested_rewrite=None, module="other",
+                        issues=[TriageIssue(summary="one issue", search_query="a general issue")]).model_dump_json()
+
+
+def test_retries_invalid_json_and_accounts_usage_from_both_attempts():
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    stub = GroqStub([_response("not-json", 20, 10), _response(_triage_json(), 30, 15)])
+    llm = GroqLLM(settings, client=stub)
+    llm.reserve_ticket(100)
+    result = llm.complete(stage="triage", system_prompt="sys", user_prompt="user",
+                          response_model=TriageOutput)
+    usage = llm.usage_snapshot()
+    assert result.solvable_by_ai is True
+    assert (usage.input_tokens, usage.output_tokens) == (50, 25)
+    assert abs(usage.cost_usd - (50 * 0.17 + 25 * 0.36) / 1_000_000) < 1e-12
+    assert len(stub.calls) == 2
+    request = stub.calls[0]
+    assert request["temperature"] == 0
+    assert request["reasoning_effort"] == "low"
+    assert request["reasoning_format"] == "hidden"
+    assert request["response_format"]["json_schema"]["strict"] is True

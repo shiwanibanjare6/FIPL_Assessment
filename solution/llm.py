@@ -1,0 +1,195 @@
+"""Groq structured-output client with local rate limits and telemetry accounting."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import json
+import threading
+import time
+from typing import TypeVar
+
+from pydantic import BaseModel, ValidationError
+
+from .config import Settings
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class DailyLimitError(RuntimeError):
+    """The account's daily allowance was exhausted."""
+
+
+class LLMCallError(RuntimeError):
+    """Safe, user-facing provider failure without request or secret contents."""
+
+
+@dataclass(frozen=True)
+class UsageSnapshot:
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+
+
+def _inline_refs(value: object, definitions: dict[str, object]) -> object:
+    if isinstance(value, list):
+        return [_inline_refs(item, definitions) for item in value]
+    if not isinstance(value, dict):
+        return value
+    ref = value.get("$ref")
+    if ref and str(ref).startswith("#/$defs/"):
+        name = str(ref).split("/")[-1]
+        return _inline_refs(definitions[name], definitions)
+    return {key: _inline_refs(item, definitions) for key, item in value.items() if key != "$defs"}
+
+
+def strict_json_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema()
+    definitions = schema.get("$defs", {})
+    result = _inline_refs(schema, definitions)
+    result.pop("title", None)
+    return result
+
+
+class RequestTokenLimiter:
+    """Simple rolling 60-second reservation for request and token quotas."""
+
+    def __init__(self, requests_per_minute: int, tokens_per_minute: int):
+        self.rpm = max(1, requests_per_minute)
+        self.tpm = max(1, tokens_per_minute)
+        self.events: deque[tuple[float, int, int]] = deque()
+        self.lock = threading.Lock()
+
+    def _totals(self, now: float) -> tuple[int, int]:
+        while self.events and now - self.events[0][0] >= 60:
+            self.events.popleft()
+        return sum(e[1] for e in self.events), sum(e[2] for e in self.events)
+
+    def reserve(self, requests: int, tokens: int, deadline: float | None = None) -> None:
+        if requests > self.rpm or tokens > self.tpm:
+            raise LLMCallError("The estimated ticket exceeds the configured local rate limit.")
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                used_requests, used_tokens = self._totals(now)
+                if used_requests + requests <= self.rpm and used_tokens + tokens <= self.tpm:
+                    self.events.append((now, requests, tokens))
+                    return
+                wait = max(0.05, self.events[0][0] + 60 - now) if self.events else 0.05
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                raise LLMCallError("Rate limit wait exceeded the ticket time budget.")
+            time.sleep(wait)
+
+
+class GroqLLM:
+    """Minimal Groq client; no developer-only data should ever be passed here."""
+
+    def __init__(self, settings: Settings, client=None):
+        if not settings.groq_api_key and client is None:
+            raise ValueError("GROQ_API_KEY is not set. Add it to .env or the environment.")
+        if client is None:
+            try:
+                from groq import Groq
+            except ImportError as exc:
+                raise RuntimeError("Install the Groq SDK with: python -m pip install -r requirements.txt") from exc
+            client = Groq(api_key=settings.groq_api_key, timeout=settings.llm_timeout_seconds, max_retries=0)
+        self.client = client
+        self.settings = settings
+        self.limiter = RequestTokenLimiter(settings.llm_rpm, settings.llm_tpm)
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cost_usd = 0.0
+        self.cache: dict[str, tuple[str, type[BaseModel]]] = {}
+
+    def reserve_ticket(self, estimated_tokens: int) -> None:
+        self.limiter.reserve(2, max(1, estimated_tokens))
+
+    def usage_snapshot(self) -> UsageSnapshot:
+        return UsageSnapshot(self.input_tokens, self.output_tokens, self.cost_usd)
+
+    def _account(self, response) -> None:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        # Groq's completion_tokens includes generated reasoning for GPT-OSS.
+        self.input_tokens += prompt
+        self.output_tokens += completion
+        self.cost_usd += (prompt * self.settings.price_input_per_1m +
+                          completion * self.settings.price_output_per_1m) / 1_000_000
+
+    @staticmethod
+    def _daily_limit(exc: Exception) -> bool:
+        text = str(exc).casefold()
+        return any(part in text for part in ("daily limit", "per day", "daily token", "daily request", "quota exceeded"))
+
+    @staticmethod
+    def _retryable(exc: Exception) -> bool:
+        try:
+            from groq import APIConnectionError, APIStatusError
+            if isinstance(exc, APIConnectionError):
+                return True
+            if isinstance(exc, APIStatusError):
+                return exc.status_code == 429 or exc.status_code >= 500
+        except ImportError:
+            pass
+        return isinstance(exc, (TimeoutError, ValidationError, json.JSONDecodeError))
+
+    def complete(self, *, stage: str, system_prompt: str, user_prompt: str,
+                 response_model: type[T], deadline: float | None = None) -> T:
+        cache_key = hashlib.sha256((self.settings.model_name + "\0" + stage + "\0" +
+                                    system_prompt + "\0" + user_prompt).encode("utf-8")).hexdigest()
+        if self.settings.llm_cache and cache_key in self.cache:
+            content, cached_model = self.cache[cache_key]
+            return cached_model.model_validate_json(content)
+
+        from groq import APIStatusError
+        last_error: Exception | None = None
+        for attempt in range(2):
+            if attempt:
+                retry_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4 + 500)
+                self.limiter.reserve(1, retry_tokens, deadline=deadline)
+            timeout = self.settings.llm_timeout_seconds
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                timeout = min(timeout, remaining)
+            try:
+                client = self.client.with_options(timeout=timeout) if hasattr(self.client, "with_options") else self.client
+                response = client.chat.completions.create(
+                    model=self.settings.model_name,
+                    messages=[{"role": "system", "content": system_prompt},
+                              {"role": "user", "content": user_prompt}],
+                    temperature=0,
+                    reasoning_effort="low",
+                    reasoning_format="hidden",
+                    response_format={"type": "json_schema", "json_schema": {
+                        "name": response_model.__name__.lower(),
+                        "strict": True,
+                        "schema": strict_json_schema(response_model),
+                    }},
+                )
+                self._account(response)
+                content = response.choices[0].message.content
+                if not content:
+                    raise json.JSONDecodeError("empty structured response", "", 0)
+                parsed = response_model.model_validate_json(content)
+                if self.settings.llm_cache:
+                    self.cache[cache_key] = (content, response_model)
+                return parsed
+            except Exception as exc:
+                if self._daily_limit(exc):
+                    raise DailyLimitError("Groq daily limit reached; stop this run and try after the quota resets.") from None
+                last_error = exc
+                can_retry = attempt == 0 and self._retryable(exc)
+                if deadline is not None and time.monotonic() + 0.25 >= deadline:
+                    can_retry = False
+                if not can_retry:
+                    break
+        # Do not include provider exception messages, which may contain request content.
+        if last_error:
+            raise LLMCallError("Groq request failed or returned invalid structured data.") from None
+        raise LLMCallError("Groq request exceeded the ticket time budget.")
