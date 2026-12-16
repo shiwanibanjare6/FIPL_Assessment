@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 
 from solution.kb import load_documents
-from solution.models import Ticket
+from solution.models import Ticket, TriageIssue, TriageOutput
 from solution.pipeline import TicketPipeline
 from solution import pipeline as pipeline_module
 from solution.rules import TECHNICAL_CLIENT_SUMMARY
@@ -113,3 +113,72 @@ def test_vague_ticket_requests_actionable_details_and_howto_unsure_avoids_cause(
         assert expected in details
     assert "subject" not in details and "description" not in details
     assert "cause" not in result.solution.summary.casefold()
+
+
+def test_judge_prompt_caps_candidates_per_issue_and_globally_preserves_public_text():
+    docs, _ = load_documents(PAST)
+    ticket_rows = [dict(row, similarity=1.0 - index * 0.01)
+                   for index, row in enumerate(row for row in docs if row["kind"] == "ticket")][:9]
+    note_by_source = {}
+    for row in docs:
+        if row["kind"] == "note":
+            note_by_source.setdefault(row["source_id"], row)
+    note_rows = [dict(row, similarity=0.9 - index * 0.01)
+                 for index, row in enumerate(note_by_source.values())][:5]
+    triage = TriageOutput(solvable_by_ai=True, reason="Two separate reported problems.", is_clear=True,
+                          missing_information=[], suggested_rewrite=None, module="other",
+                          issues=[TriageIssue(summary=f"issue {i}", search_query=f"query {i}") for i in range(3)])
+    ticket = Ticket.model_validate({"ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z",
+                                    "client_id": "C-TEST", "subject": "Two issues",
+                                    "description": "Issue one. Issue two."})
+    pipeline = TicketPipeline(FakeSearch([]), FakeLLM(), str(PAST))
+    prompt, per_issue = pipeline._judge_prompt(ticket, triage,
+                                               [ticket_rows + note_rows for _ in triage.issues])
+    assert len(per_issue) == 3
+    for rows in per_issue:
+        assert sum(row["kind"] == "ticket" for row in rows) <= 3
+        assert sum(row["kind"] == "note" for row in rows) <= 2
+    union = {row["source_id"]: row for rows in per_issue for row in rows}
+    assert sum(row["kind"] == "ticket" for row in union.values()) <= 6
+    assert sum(row["kind"] == "note" for row in union.values()) <= 4
+    payload = json.loads(prompt.split("\n", 1)[1])
+    sent = {row["source_id"]: row["public_text"] for row in payload["candidates"]}
+    for sid, row in union.items():
+        if len(row["public_text"]) <= 1400:
+            assert sent[sid] == row["public_text"]
+
+
+def test_prediction_confidence_is_rounded_to_two_places():
+    docs, _ = load_documents(PAST)
+    source = next(row for row in docs if row["kind"] == "ticket")
+    llm = FakeLLM()
+    prediction = TicketPipeline(FakeSearch([source]), llm, str(PAST)).process({
+        "ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
+        "client_id": "C-TEST", "subject": "A made-up issue", "description": "A grounded support question."})
+    assert prediction.confidence == round(prediction.confidence, 2)
+    assert prediction.solvable_by_ai.confidence == round(prediction.solvable_by_ai.confidence, 2)
+
+
+def test_shared_error_code_does_not_make_mismatched_past_ticket_support():
+    docs, _ = load_documents(PAST)
+    candidates = [dict(next(row for row in docs if row["source_id"] == sid), similarity=0.9)
+                  for sid in ("T-10004", "T-10017")]
+    ticket = {"ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
+              "client_id": "C-TEST", "subject": "E-invoice rejected despite valid login",
+              "description": "The government invoice number is missing from the rejected invoice. "
+                             "The saved login was checked and works, but the token service is stopped. "
+                             "The error is SAL-EINV-401."}
+    prediction = TicketPipeline(FakeSearch(candidates), FakeLLM(verdict="supports"), str(PAST)).process(ticket)
+    assert [citation.id for citation in prediction.citations] == ["T-10004"]
+    assert "T-10017" in prediction.similar_ticket_ids
+
+
+def test_error_code_filter_keeps_each_focused_issue_in_a_multi_issue_ticket():
+    docs, _ = load_documents(PAST)
+    text = ("Two separate problems: old bill and stock value run. The old month bill refuses to post "
+            "(FIN-AP-217). Separately, the stock valuation run has made no progress for six hours "
+            "(INV-VAL-900). These are two different issues.")
+    records = {row["source_id"]: row for row in docs if row["kind"] == "ticket"}
+    assert pipeline_module._shared_code_has_public_detail(text, records["T-10001"], {"fin-ap-217"})
+    assert pipeline_module._shared_code_has_public_detail(text, records["T-10002"], {"inv-val-900"})
+    assert not pipeline_module._shared_code_has_public_detail(text, records["T-10015"], {"inv-val-900"})

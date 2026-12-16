@@ -40,7 +40,8 @@ class FakeLLM:
         from solution.llm import UsageSnapshot
         return UsageSnapshot(self.input_tokens, self.output_tokens, self.cost_usd)
 
-    def complete(self, *, stage, system_prompt, user_prompt, response_model, deadline=None):
+    def complete(self, *, stage, system_prompt, user_prompt, response_model, deadline=None,
+                 response_repair=None):
         self.calls.append((stage, system_prompt, user_prompt))
         self.input_tokens += 20
         self.output_tokens += 10

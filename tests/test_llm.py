@@ -1,6 +1,7 @@
 """Groq client usage and retry accounting against a local SDK-shaped stub."""
 
 from types import SimpleNamespace
+import json
 import httpx
 from groq import APIStatusError
 
@@ -74,3 +75,49 @@ def test_retries_groq_invalid_schema_400_once():
                           response_model=TriageOutput)
     assert result.solvable_by_ai is True
     assert len(stub.calls) == 2
+
+
+def test_triage_repairs_empty_issues_and_overlong_reason_logs_only_schema_diagnostics(caplog):
+    from solution.models import Ticket
+    from solution.pipeline import _repair_triage_response
+
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    raw = {"solvable_by_ai": True, "reason": "R" * 450, "is_clear": False,
+           "missing_information": [], "suggested_rewrite": None, "module": "other", "issues": []}
+    stub = GroqStub([_response(json.dumps(raw), 40, 12)])
+    llm = GroqLLM(settings, client=stub)
+    llm.reserve_ticket(100)
+    ticket = Ticket(ticket_id="T-98765", created_at="2026-01-01T00:00:00Z", client_id="C-TEST",
+                    subject="It is not working", description="It is not working.")
+    with caplog.at_level("WARNING", logger="solution.llm"):
+        result = llm.complete(stage="triage", system_prompt="sys", user_prompt="user",
+                              response_model=TriageOutput,
+                              response_repair=lambda value: _repair_triage_response(value, ticket))
+    assert len(result.issues) == 1
+    assert len(result.reason) == 400
+    assert result.issues[0].search_query == "It is not working It is not working."
+    assert "\"field\":\"issues\",\"type\":\"value_error\"" in caplog.text
+    assert "\"field\":\"reason\",\"type\":\"string_too_long\"" in caplog.text
+    assert "It is not working" not in caplog.text
+    assert len(stub.calls) == 1
+
+
+def test_triage_repair_truncates_unbounded_issue_fields():
+    from solution.models import Ticket
+    from solution.pipeline import _repair_triage_response
+
+    settings = Settings("test-key", "openai/gpt-oss-20b", 0.17, 0.36, 10, 8000, 8, False, "")
+    raw = {"solvable_by_ai": True, "reason": "Routine request.", "is_clear": True,
+           "missing_information": [], "suggested_rewrite": None, "module": "other",
+           "issues": [{"summary": "S" * 500, "search_query": "Q" * 2000}]}
+    stub = GroqStub([_response(json.dumps(raw), 40, 12)])
+    llm = GroqLLM(settings, client=stub)
+    llm.reserve_ticket(100)
+    ticket = Ticket(ticket_id="T-98765", created_at="2026-01-01T00:00:00Z", client_id="C-TEST",
+                    subject="Synthetic issue", description="Synthetic details.")
+    result = llm.complete(stage="triage", system_prompt="sys", user_prompt="user",
+                          response_model=TriageOutput,
+                          response_repair=lambda value: _repair_triage_response(value, ticket))
+    assert len(result.issues[0].summary) == 300
+    assert len(result.issues[0].search_query) == 1200
+    assert len(stub.calls) == 1

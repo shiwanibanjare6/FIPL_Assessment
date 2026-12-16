@@ -6,15 +6,17 @@ from collections import deque
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import threading
 import time
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 
 T = TypeVar("T", bound=BaseModel)
+logger = logging.getLogger(__name__)
 
 
 class DailyLimitError(RuntimeError):
@@ -160,7 +162,8 @@ class GroqLLM:
         return "generated json does not match the expected schema" in text or "failed_generation" in text
 
     def complete(self, *, stage: str, system_prompt: str, user_prompt: str,
-                 response_model: type[T], deadline: float | None = None) -> T:
+                 response_model: type[T], deadline: float | None = None,
+                 response_repair: Callable[[object], object] | None = None) -> T:
         cache_key = hashlib.sha256((self.settings.model_name + "\0" + stage + "\0" +
                                     system_prompt + "\0" + user_prompt).encode("utf-8")).hexdigest()
         if self.settings.llm_cache and cache_key in self.cache:
@@ -200,9 +203,27 @@ class GroqLLM:
                 content = response.choices[0].message.content
                 if not content:
                     raise json.JSONDecodeError("empty structured response", "", 0)
-                parsed = response_model.model_validate_json(content)
+                decoded = json.loads(content)
+                try:
+                    parsed = response_model.model_validate(decoded)
+                except ValidationError as validation_error:
+                    safe_errors = [
+                        {"field": ".".join(str(part) for part in error.get("loc", ())) or "$",
+                         "type": str(error.get("type", "validation_error"))}
+                        for error in validation_error.errors(include_url=False)
+                    ]
+                    logger.warning("Structured response validation failed stage=%s errors=%s",
+                                   stage, json.dumps(safe_errors, separators=(",", ":")))
+                    if response_repair is None:
+                        raise
+                    decoded = response_repair(decoded)
+                    parsed = response_model.model_validate(decoded)
+                else:
+                    if response_repair is not None:
+                        decoded = response_repair(decoded)
+                        parsed = response_model.model_validate(decoded)
                 if self.settings.llm_cache:
-                    self.cache[cache_key] = (content, response_model)
+                    self.cache[cache_key] = (parsed.model_dump_json(), response_model)
                 return parsed
             except Exception as exc:
                 if self._daily_limit(exc):

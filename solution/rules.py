@@ -26,7 +26,7 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
     if not triage.solvable_by_ai:
         return Prediction(
             ticket_id=ticket_id,
-            solvable_by_ai=SolvableByAI(value=False, confidence=0.8, reason=triage.reason),
+            solvable_by_ai=SolvableByAI(value=False, confidence=round(0.8, 2), reason=triage.reason),
             clarity=Clarity(is_clear=triage.is_clear,
                             missing_information=useful_missing_information(triage.missing_information) if not triage.is_clear else [],
                             suggested_rewrite=triage.suggested_rewrite),
@@ -117,7 +117,8 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
     confidence = min(issue_confidence or [0.2])
     return Prediction(
         ticket_id=ticket_id,
-        solvable_by_ai=SolvableByAI(value=True, confidence=0.85 if found_support else 0.65, reason=triage.reason),
+        solvable_by_ai=SolvableByAI(value=True,
+                                    confidence=round(0.85 if found_support else 0.65, 2), reason=triage.reason),
         clarity=Clarity(is_clear=triage.is_clear,
                         missing_information=useful_missing_information(triage.missing_information) if not triage.is_clear else [],
                         suggested_rewrite=triage.suggested_rewrite or ("Please describe what happened, the affected record or file, its current status, and the steps that reproduce the issue." if not triage.is_clear else None)),
@@ -125,5 +126,5 @@ def make_prediction(ticket_id: str, triage: TriageOutput, issue_judgements: list
         visibility="technical_restricted" if requires_technical else "direct",
         solution=Solution(summary=summary, steps=steps, audience="client"), technical_solution=technical_solution,
         citations=citations, similar_ticket_ids=list(dict.fromkeys(related_ticket_ids)),
-        confidence=max(0.0, min(1.0, confidence)), telemetry=telemetry,
+        confidence=round(max(0.0, min(1.0, confidence)), 2), telemetry=telemetry,
     )
