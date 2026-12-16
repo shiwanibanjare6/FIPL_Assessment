@@ -86,5 +86,23 @@ class HybridSearch:
         score_map = dict(selected)
         all_ranked = ranked_tickets + ranked_notes
         rank_sim = {idx: max(0.0, min(1.0, float(score) / (2 / (RRF_K + 1)))) for idx, score in all_ranked}
-        return [dict(self.docs[i], similarity=rank_sim.get(i, 0.0)) for i in sorted(selected_ids,
-                key=lambda i: (-score_map.get(i, 0.0), self.docs[i]["doc_id"]))]
+        grouped: dict[str, list[int]] = {}
+        for idx in selected_ids:
+            grouped.setdefault(self.docs[idx]["source_id"], []).append(idx)
+
+        results: list[dict[str, Any]] = []
+        for source_id, indexes in grouped.items():
+            indexes.sort(key=lambda i: (-score_map.get(i, 0.0), self.docs[i]["doc_id"]))
+            rows = [self.docs[i] for i in indexes]
+            best = rows[0]
+            result = dict(best)
+            result["doc_id"] = source_id
+            result["chunk_doc_ids"] = [row["doc_id"] for row in rows]
+            result["search_text"] = "\n\n".join(row["search_text"] for row in rows)
+            result["public_text"] = "\n\n".join(row["public_text"] for row in rows)
+            result["error_codes"] = list(dict.fromkeys(code for row in rows for code in row.get("error_codes", [])))
+            result["similarity"] = max((rank_sim.get(i, 0.0) for i in indexes), default=0.0)
+            results.append(result)
+        return sorted(results, key=lambda row: (-max((score_map.get(i, 0.0)
+                                                      for i in grouped[row["source_id"]]), default=0.0),
+                                                   row["source_id"]))
