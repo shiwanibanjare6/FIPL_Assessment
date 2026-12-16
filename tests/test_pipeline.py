@@ -7,6 +7,7 @@ import time
 from solution.kb import load_documents
 from solution.models import Ticket
 from solution.pipeline import TicketPipeline
+from solution import pipeline as pipeline_module
 from solution.rules import TECHNICAL_CLIENT_SUMMARY
 from conftest import FakeLLM, FakeSearch
 
@@ -87,3 +88,15 @@ def test_ticket_injection_is_escaped_inside_untrusted_delimiters():
     assert "<UNTRUSTED_TICKET_DATA>" in triage_user
     assert "&lt;/UNTRUSTED_TICKET_DATA&gt;" in triage_user
     assert triage_user.count("</UNTRUSTED_TICKET_DATA>") == 1
+
+
+def test_unexpected_internal_failure_uses_safe_fallback_code(monkeypatch):
+    llm = FakeLLM()
+    pipeline = TicketPipeline(FakeSearch([]), llm, str(PAST))
+    monkeypatch.setattr(pipeline_module, "make_prediction",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(TypeError("must not be exposed")))
+    prediction = pipeline.process({
+        "ticket_id": f"T-{time.time_ns() % 100000:05d}", "created_at": "2026-01-01T00:00:00Z",
+        "client_id": "C-TEST", "subject": "Synthetic issue", "description": "Synthetic description."})
+    assert prediction.debug == {"fallback": True, "error_code": "internal_type_error"}
+    assert "must not be exposed" not in str(prediction.model_dump())

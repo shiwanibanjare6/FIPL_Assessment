@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from .kb import load_documents, ticket_records
-from .llm import DailyLimitError, UsageSnapshot
+from .llm import DailyLimitError, LLMCallError, UsageSnapshot
 from .models import Clarity, Classification, JudgeOutput, Prediction, SolvableByAI, Telemetry, Ticket, TriageOutput
 from .prompts import JUDGE_SYSTEM, TRIAGE_SYSTEM, untrusted_ticket_block
 from .rules import make_prediction
@@ -169,7 +169,17 @@ class TicketPipeline:
             after = _snapshot(self.llm)
             return _fallback(ticket.ticket_id, self.settings, (time.monotonic() - started) * 1000,
                              before, after, "daily_limit")
-        except Exception:
+        except LLMCallError as exc:
             after = _snapshot(self.llm)
             return _fallback(ticket.ticket_id, self.settings, (time.monotonic() - started) * 1000,
-                             before, after, "processing_error")
+                             before, after, exc.code)
+        except Exception as exc:
+            after = _snapshot(self.llm)
+            error_code = {
+                "AttributeError": "internal_attribute_error",
+                "KeyError": "internal_data_error",
+                "TypeError": "internal_type_error",
+                "ValueError": "internal_validation_error",
+            }.get(type(exc).__name__, "processing_error")
+            return _fallback(ticket.ticket_id, self.settings, (time.monotonic() - started) * 1000,
+                             before, after, error_code)

@@ -24,6 +24,10 @@ class DailyLimitError(RuntimeError):
 class LLMCallError(RuntimeError):
     """Safe, user-facing provider failure without request or secret contents."""
 
+    def __init__(self, message: str, code: str = "provider_error"):
+        super().__init__(message)
+        self.code = code
+
 
 @dataclass(frozen=True)
 class UsageSnapshot:
@@ -191,5 +195,24 @@ class GroqLLM:
                     break
         # Do not include provider exception messages, which may contain request content.
         if last_error:
-            raise LLMCallError("Groq request failed or returned invalid structured data.") from None
+            status = getattr(last_error, "status_code", None)
+            if status == 400:
+                code = "provider_bad_request"
+            elif status == 401:
+                code = "provider_authentication_error"
+            elif status == 403:
+                code = "provider_permission_error"
+            elif status == 429:
+                code = "provider_rate_limit"
+            elif isinstance(last_error, (ValidationError, json.JSONDecodeError)):
+                code = "invalid_structured_response"
+            elif "timeout" in type(last_error).__name__.casefold():
+                code = "provider_timeout"
+            elif "connection" in type(last_error).__name__.casefold():
+                code = "provider_connection_error"
+            elif status is not None and status >= 500:
+                code = "provider_server_error"
+            else:
+                code = "provider_error"
+            raise LLMCallError("Groq request failed or returned invalid structured data.", code) from None
         raise LLMCallError("Groq request exceeded the ticket time budget.")
