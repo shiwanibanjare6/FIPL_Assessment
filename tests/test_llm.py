@@ -79,6 +79,8 @@ def test_retries_groq_invalid_schema_400_once():
                           response_model=TriageOutput)
     assert result.solvable_by_ai is True
     assert len(stub.calls) == 2
+    assert stub.calls[0]["response_format"]["type"] == "json_schema"
+    assert stub.calls[1]["response_format"] == {"type": "json_object"}
 
 
 def test_triage_repairs_empty_issues_and_overlong_reason_logs_only_schema_diagnostics(caplog):

@@ -227,6 +227,11 @@ class GroqLLM:
                         "schema": strict_json_schema(response_model),
                     }},
                 )
+                # Groq can reject a generated structured response with HTTP 400 even
+                # when the request schema is valid. Retry once as JSON, then enforce
+                # the same response model locally before accepting any result.
+                if attempt and last_error is not None and self._invalid_output_status(last_error):
+                    request["response_format"] = {"type": "json_object"}
                 response = self._create_before_deadline(client, request, deadline)
                 self._account(response)
                 content = response.choices[0].message.content

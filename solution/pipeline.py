@@ -61,6 +61,34 @@ def _has_specific_error_symptom(ticket: Ticket) -> bool:
     return len(words) >= 5 and symptom is not None
 
 
+def _lacks_required_evidence(ticket: Ticket) -> bool:
+    """Detect an explicitly unavailable artifact/status needed to narrow the issue."""
+    text = " ".join((ticket.subject, ticket.description, ticket.attachments_text or "")).casefold()
+    evidence = r"(?:file|sample|record|status|log|export|screenshot|statement|report|document)"
+    unavailable = (r"(?:don't|do not|doesn't|does not|can't|cannot|unable to|without|missing|"
+                   r"not available|unavailable|no)\W{0,20}(?:have\W{1,8})?(?:a\W+|the\W+|any\W+)?" + evidence +
+                   r"|" + evidence + r"\W{0,35}(?:isn't|is not|aren't|are not|unavailable|missing|"
+                   r"not available|don't have|do not have)")
+    cannot_narrow = r"(?:can't|cannot|unable to|hard to|impossible to)\W{0,45}(?:tell|narrow|identify|confirm|determine)"
+    without_needed = r"(?:without|until|unless)\W{0,35}" + evidence
+    passive_cause = (r"(?:cause|issue|problem)\W{0,25}(?:can't|cannot|can't be|cannot be)\W{0,20}"
+                     r"(?:narrowed|identified|determined|confirmed)\W{0,35}" + without_needed)
+    return bool(re.search(unavailable, text) or
+                (re.search(cannot_narrow, text) and re.search(without_needed, text)) or
+                re.search(passive_cause, text))
+
+
+def _module_from_bill_context(ticket: Ticket) -> str | None:
+    text = " ".join((ticket.subject, ticket.description, ticket.attachments_text or "")).casefold()
+    if re.search(r"\b(customer|client)\b.{0,45}\b(bill|invoice|print|printing|printout)\b|"
+                 r"\b(bill|invoice)\b.{0,45}\b(customer|client)\b", text):
+        return "sales"
+    if re.search(r"\b(supplier|vendor)\b.{0,45}\b(bill|invoice)\b|"
+                 r"\b(bill|invoice)\b.{0,45}\b(supplier|vendor)\b", text):
+        return "finance"
+    return None
+
+
 def _shared_code_has_public_detail(ticket_text: str, candidate: dict[str, Any],
                                   shared_codes: set[str]) -> bool:
     """Require symptom detail beyond a shared code before accepting ticket support."""
@@ -295,10 +323,15 @@ class TicketPipeline:
                         " ".join((ticket.subject, ticket.description, ticket.attachments_text or "")))
                     if code_module:
                         triage.module = code_module
+                bill_module = _module_from_bill_context(ticket)
+                if bill_module:
+                    triage.module = bill_module
                 if _has_specific_error_symptom(ticket):
                     triage.is_clear = True
                     triage.missing_information = []
                     triage.suggested_rewrite = None
+                if _lacks_required_evidence(ticket):
+                    triage.is_clear = False
             if triage.suggested_rewrite is None and not triage.is_clear:
                 triage.suggested_rewrite = (
                     "Please describe what happened, the affected record or file, its current status, "

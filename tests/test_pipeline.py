@@ -7,7 +7,8 @@ import time
 from solution.kb import load_documents
 from solution.models import Ticket, TriageIssue, TriageOutput
 from solution.pipeline import (TICKET_DEADLINE_SECONDS, TicketPipeline,
-                               _has_specific_error_symptom, _is_explicitly_out_of_scope)
+                               _has_specific_error_symptom, _is_explicitly_out_of_scope,
+                               _lacks_required_evidence, _module_from_bill_context)
 from solution import pipeline as pipeline_module
 from solution.rules import TECHNICAL_CLIENT_SUMMARY
 from conftest import FakeLLM, FakeSearch
@@ -139,6 +140,24 @@ def test_specific_error_code_and_symptom_is_clear_without_a_screenshot():
                                     "description": "Government invoice number is missing; token service stopped. "
                                                    "The error is SAL-EINV-401."})
     assert _has_specific_error_symptom(ticket)
+
+
+def test_missing_required_evidence_makes_ticket_unclear():
+    ticket = Ticket.model_validate({"ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z",
+                                    "client_id": "C-TEST", "subject": "Upload fails",
+                                    "description": "It refuses the file, but I don't have the sample or status."})
+    assert _lacks_required_evidence(ticket)
+    result = TicketPipeline(FakeSearch([]), FakeLLM(is_clear=True), str(PAST)).process(ticket)
+    assert result.clarity.is_clear is False
+
+
+def test_bill_module_routing_uses_customer_sales_and_supplier_finance():
+    def route(subject, description):
+        return _module_from_bill_context(Ticket.model_validate({
+            "ticket_id": "T-98765", "created_at": "2026-01-01T00:00:00Z",
+            "client_id": "C-TEST", "subject": subject, "description": description}))
+    assert route("Customer bill print settings", "The customer invoice prints incorrectly.") == "sales"
+    assert route("Supplier invoice", "A supplier bill has the wrong date.") == "finance"
 
 
 def test_first_main_module_cues_and_total_deadline_are_in_triage_prompt():

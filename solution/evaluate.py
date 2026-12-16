@@ -40,7 +40,8 @@ def run_evaluation(gold_path: str, metrics_path: str, settings: Settings,
         return 1
     gold_file = Path(gold_path)
     metrics_file = Path(metrics_path)
-    predictions_file = metrics_file.parent / "predictions_eval.jsonl"
+    # Keep per-ticket evaluation records outside the submission folder.
+    predictions_file = metrics_file.parent.parent / "predictions_eval.jsonl"
     try:
         gold_rows: list[dict[str, Any]] = json.loads(gold_file.read_text(encoding="utf-8"))
         search = HybridSearch(index_dir, settings.embedding_model)
