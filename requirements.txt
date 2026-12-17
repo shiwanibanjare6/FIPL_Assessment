@@ -5,3 +5,5 @@ rank-bm25==0.2.2
 numpy==2.2.6
 fastembed==0.7.3
 pytest==8.4.1
+
+jsonschema==4.25.1
