@@ -29,8 +29,6 @@ For this I used four commands which are index,predict,evaluate and view. when we
 
 
 ## Architecture
- ## Architecture Explanation
-
 The architecture has four main parts.
 
 **First step – Understanding the ticket:**
