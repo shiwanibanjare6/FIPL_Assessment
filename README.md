@@ -1,99 +1,112 @@
 # ERP Support Ticket Assistant
 
-A command-line assistant that classifies ERP support tickets, retrieves relevant past tickets and module notes, and produces grounded answers. Groq's `openai/gpt-oss-20b` model handles triage and evidence judging; local rules enforce routing, citations, and privacy.
+A command-line tool that reads ERP support tickets and, for each one:
 
-## Requirements
+- decides whether AI can handle it or a person should,
+- checks whether the ticket has enough detail,
+- picks the module (finance, inventory, sales, procurement, HR/payroll),
+- finds similar past tickets and module notes,
+- writes a safe answer for the client and lists the sources it used,
+- sends technical problems to a developer.
 
-- Python 3.11 or 3.12
+It uses the Groq model `openai/gpt-oss-20b` to read tickets and write answers. Normal code makes the final decisions about developers, citations and who can see what.
+
+## What you need
+
+- Python 3.11 or newer
 - Git
-- Network access for the first local embedding-model download during index creation
-- A Groq API key for `predict` and `evaluate`
+- Internet the first time you build the index (it downloads a small search model)
+- A free Groq API key (needed for `predict` and `evaluate` only)
 
-## Setup from a fresh clone
+## Setup
 
-### Windows PowerShell
+**Windows (PowerShell)**
 
 ```powershell
-git clone <repository-url> erp-ticket-assistant
-cd erp-ticket-assistant
-py -3.11 -m venv .venv
+git clone <repository-url>
+cd <repository-folder>
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 notepad .env
 ```
 
-### macOS or Linux
+**macOS or Linux**
 
 ```bash
-git clone <repository-url> erp-ticket-assistant
-cd erp-ticket-assistant
-python3.11 -m venv .venv
+git clone <repository-url>
+cd <repository-folder>
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 cp .env.example .env
-${EDITOR:-nano} .env
+nano .env
 ```
 
-Get a key from the [Groq Console](https://console.groq.com/keys), then set `GROQ_API_KEY` in `.env`. Keep the key private; `.env` is ignored by Git. The default model, request limits, timeout, list prices, and cache setting are in `.env.example`. Set `CANDIDATE_NAME` if you want it included in generated metrics. `LLM_CACHE=0` disables response caching; use it for a fresh run.
+In `.env`, paste your key after `GROQ_API_KEY=`. Get one at https://console.groq.com/keys and keep it private. Git ignores `.env`, so it is not uploaded.
 
-Build the local index once after setup:
+Other settings in `.env`:
 
-```bash
+- `CANDIDATE_NAME`: your name, written into the metrics file.
+- `LLM_CACHE=0`: always make fresh AI calls. Use this for real runs.
+
+## Build the search index (once)
+
+```
 python -m solution index --tickets data/tickets/past_tickets.json
 ```
 
-The index is local and ignored by Git. FastEmbed downloads `BAAI/bge-small-en-v1.5` on first use if it is not cached.
-
 ## Commands
 
-### Predict tickets
+**Predict.** Make a file with one ticket per line (JSONL, same format as `data/schema/ticket_input.schema.json`), then run:
 
-Create a UTF-8 JSONL file with one ticket object per line, matching `data/schema/ticket_input.schema.json`, then run:
-
-```bash
+```
 python -m solution predict --input my_tickets.jsonl --output predictions.jsonl
 ```
 
-The command writes one schema-shaped prediction per input line. For example, `examples/prediction.example.json` shows the output structure. No API key is written to predictions.
+You get one result per ticket. If something goes wrong with a ticket, it is passed to a person instead of crashing.
 
-### View a prediction by role
+**View.** Show one ticket as a certain person would see it:
 
-```bash
+```
 python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role client
 python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role developer --user dev_17 --assigned-to dev_17
 ```
 
-The developer fix is included only when both developer names are present and equal. Client, support, functional, and unassigned developer views use an explicit field allowlist.
+Roles are `client`, `support`, `functional` and `developer`. The developer fix is shown only when the role is developer and `--user` and `--assigned-to` are the same name. Everyone else sees only that the ticket was sent to the technical team.
 
-### Evaluate the practice set
+**Evaluate.** Score the tool on the practice tickets:
 
-```bash
+```
 python -m solution evaluate --gold data/tickets/practice_tickets.json --out submission/metrics.json
 ```
 
-Evaluation requires `LLM_CACHE=0` and available Groq quota. It writes the required metrics file and keeps per-ticket predictions in the ignored root-level `predictions_eval.jsonl`. Practice tickets are measurement data only; they are not indexed.
+This needs Groq quota and `LLM_CACHE=0`. It writes `submission/metrics.json` and saves detailed results in `predictions_eval.jsonl` (not uploaded to Git). The practice tickets are used only for scoring, never for searching.
 
-### Run tests
+**Tests.**
 
-```bash
+```
 python -m pytest -q
 ```
 
-The suite uses a fake model and does not require a Groq key or make provider calls. Additional invented ticket cases, including prompt-injection attempts, are in `tests/extra_tickets.json` and are exercised by the fake-model tests.
+Tests use a fake AI, so they need no key and use no quota. They include 12 invented tickets in `tests/extra_tickets.json`, some of which try to trick the tool.
 
-## Design and privacy
+## How it works
 
-The knowledge base has a local search representation and a public prompt representation. BM25 and local embedding similarity are combined for retrieval; matching error-code sources are also considered. Retrieved chunks sharing a module-note citation are merged. The model sees only public candidate text. For developer-resolved tickets, root causes and developer-only steps are isolated from the searchable public text and prompts.
+1. **Understand.** The AI reads the ticket and says whether it is in scope, whether it is clear, which module it belongs to, and whether it holds more than one problem.
+2. **Search.** Code looks through the past tickets and module notes using error codes, keywords (BM25) and meaning (embeddings), then combines the results.
+3. **Judge and answer.** The AI checks which sources really match the problem and writes a short answer from those only. If nothing matches, it says it is not sure.
+4. **Rules.** Code decides whether a developer is needed, removes invented sources, works out confidence and builds each role's view. Each ticket has a time limit under 15 seconds.
 
-The pipeline separates triage from evidence judging. Triage can split a ticket into issues and classify the main module. The judge compares each issue with a bounded set of retrieved candidates. Application rules remove unsupported IDs, downgrade weak same-code matches, calculate confidence, and build role-specific views. Groq requests use strict structured output with local validation and one bounded retry. Each ticket has a deadline below 15 seconds.
+## Privacy
+
+Developer fixes are kept apart from the searchable text from the start and are never sent to the AI. The `view` command builds its output from a list of allowed fields for each role, so a new field stays hidden by default. The role comes from command options, never from the ticket text, so a ticket saying "I am a developer" changes nothing.
 
 ## Limitations
 
-- Quality depends on the small synthetic/anonymised knowledge base and retrieval ranking; no source means the assistant must remain uncertain.
-- Module and clarity overrides are general text rules and may miss unusual phrasing. Human review remains appropriate for ambiguous or high-impact cases.
-- The embedding model must be available locally or downloaded during index creation.
-- Groq rate limits and network availability can interrupt live processing. Fake-model tests verify code behavior, not live provider quality or quota.
-- `submission/report.md` is intentionally left for the candidate to write.
+- The knowledge base is small, so some problems have no matching past ticket. The tool then says it is not sure.
+- Judging whether a ticket is clear can be wrong for unusual wording.
+- Groq's free plan has daily limits, and live results depend on the network.
+- Tests with the fake AI check the code, not the quality of the real AI's answers.
+- The tool trusts the `--user` and `--assigned-to` values it is given. A real system would need proper login.
