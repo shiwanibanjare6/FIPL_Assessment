@@ -95,7 +95,7 @@ Also, the role comes from the command-line options and not from the ticket text.
 
 
 
-## 6. Results
+##  Results
 | Metric | Value on practice_tickets |
 |---|---|
 | solvability_accuracy | 1.0 |
@@ -104,7 +104,7 @@ Also, the role comes from the command-line options and not from the ticket text.
 | citation_hit_rate | 0.8667 |
 | avg_cost_usd_per_ticket | 0.0004 |
 
-## 7. Limitations and next steps
+## Limitations and next steps
 The main limitations of my project were:
 
 First was **judging clarity**. Some tickets like T-20004, T-20015, and T-20016 were marked clear but were expected to be unclear, and T-20002 was the reverse.
