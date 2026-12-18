@@ -1,112 +1,207 @@
 # ERP Support Ticket Assistant
 
-A command-line tool that reads ERP support tickets and, for each one:
+An AI-based tool that reads ERP support tickets and helps the support team handle them.
 
-- decides whether AI can handle it or a person should,
-- checks whether the ticket has enough detail,
-- picks the module (finance, inventory, sales, procurement, HR/payroll),
-- finds similar past tickets and module notes,
-- writes a safe answer for the client and lists the sources it used,
-- sends technical problems to a developer.
+For every ticket, it:
 
-It uses the Groq model `openai/gpt-oss-20b` to read tickets and write answers. Normal code makes the final decisions about developers, citations and who can see what.
+- Checks whether AI can handle the ticket or a person is needed.
+- Checks whether the ticket has enough information.
+- Identifies the correct module, such as Finance, Inventory, Sales, Procurement or HR/Payroll.
+- Searches for similar past tickets and module notes.
+- Generates a safe answer for the client using the information found.
+- Sends technical issues to the developer.
 
-## What you need
+The project uses the Groq model `openai/gpt-oss-20b` to understand tickets and generate answers. Important decisions, such as developer assignment, citations and data access, are handled by normal Python code.
+
+## Requirements
+
+Before starting, make sure you have:
 
 - Python 3.11 or newer
-- Git
-- Internet the first time you build the index (it downloads a small search model)
-- A free Groq API key (needed for `predict` and `evaluate` only)
+- Git installed
+- A Groq API key (needed for prediction and evaluation)
+- Internet connection (needed when building the search index for the first time)
 
-## Setup
+## Setup (Windows)
 
-**Windows (PowerShell)**
+**1. Clone the project**
 
 ```powershell
 git clone <repository-url>
 cd <repository-folder>
+```
+
+**2. Create and activate a virtual environment**
+
+```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+```
+
+**3. Install the required packages**
+
+```powershell
 python -m pip install -r requirements.txt
+```
+
+**4. Set up the API key**
+
+```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-**macOS or Linux**
+Open the `.env` file and add your Groq API key:
+
+```env
+GROQ_API_KEY=your_groq_api_key
+```
+
+You can get your API key from [Groq Console](https://console.groq.com/keys).
+
+Keep your API key private. The `.env` file is ignored by Git, so it won't be uploaded to GitHub.
+
+Other settings:
+
+- `CANDIDATE_NAME`: Your name, which is added to the metrics file.
+- `LLM_CACHE=0`: Makes fresh AI calls instead of using cached results. Use this for actual testing.
+
+## Build the Search Index
+
+Run this command once to prepare the past tickets for searching:
 
 ```bash
-git clone <repository-url>
-cd <repository-folder>
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
-nano .env
-```
-
-In `.env`, paste your key after `GROQ_API_KEY=`. Get one at https://console.groq.com/keys and keep it private. Git ignores `.env`, so it is not uploaded.
-
-Other settings in `.env`:
-
-- `CANDIDATE_NAME`: your name, written into the metrics file.
-- `LLM_CACHE=0`: always make fresh AI calls. Use this for real runs.
-
-## Build the search index (once)
-
-```
 python -m solution index --tickets data/tickets/past_tickets.json
 ```
 
-## Commands
+The system creates a search index using the past tickets and module information.
 
-**Predict.** Make a file with one ticket per line (JSONL, same format as `data/schema/ticket_input.schema.json`), then run:
+## How to Use
 
-```
+### 1. Predict
+
+Prepare a JSONL file containing one ticket per line. Use the format given in `data/schema/ticket_input.schema.json`.
+
+Run:
+
+```bash
 python -m solution predict --input my_tickets.jsonl --output predictions.jsonl
 ```
 
-You get one result per ticket. If something goes wrong with a ticket, it is passed to a person instead of crashing.
+The system processes each ticket and saves the results in `predictions.jsonl`.
 
-**View.** Show one ticket as a certain person would see it:
+If something goes wrong while processing a ticket, it sends that ticket for manual handling instead of stopping the entire program.
 
-```
+### 2. View a Ticket
+
+You can check what different users are allowed to see.
+
+**Client view:**
+
+```bash
 python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role client
+```
+
+**Developer view:**
+
+```bash
 python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role developer --user dev_17 --assigned-to dev_17
 ```
 
-Roles are `client`, `support`, `functional` and `developer`. The developer fix is shown only when the role is developer and `--user` and `--assigned-to` are the same name. Everyone else sees only that the ticket was sent to the technical team.
+The available roles are:
 
-**Evaluate.** Score the tool on the practice tickets:
+- Client
+- Support
+- Functional
+- Developer
 
-```
+Developer fixes are visible only when the role is `developer` and the username matches the assigned developer. Other users can only see that the ticket has been sent to the technical team.
+
+### 3. Evaluate
+
+You can test the system using the practice tickets and check how well it performs.
+
+```bash
 python -m solution evaluate --gold data/tickets/practice_tickets.json --out submission/metrics.json
 ```
 
-This needs Groq quota and `LLM_CACHE=0`. It writes `submission/metrics.json` and saves detailed results in `predictions_eval.jsonl` (not uploaded to Git). The practice tickets are used only for scoring, never for searching.
+This command needs a working Groq API key and available API quota.
 
-**Tests.**
+It generates:
 
-```
+- `submission/metrics.json` – performance results.
+- `predictions_eval.jsonl` – detailed prediction results.
+
+The practice tickets are used only for testing and are never included in the search database.
+
+### 4. Run Tests
+
+```bash
 python -m pytest -q
 ```
 
-Tests use a fake AI, so they need no key and use no quota. They include 12 invented tickets in `tests/extra_tickets.json`, some of which try to trick the tool.
+The tests use a fake AI model, so you don't need an API key or Groq quota to run them.
 
-## How it works
+There are also 12 additional test tickets in `tests/extra_tickets.json`, including tickets that try to trick the system.
 
-1. **Understand.** The AI reads the ticket and says whether it is in scope, whether it is clear, which module it belongs to, and whether it holds more than one problem.
-2. **Search.** Code looks through the past tickets and module notes using error codes, keywords (BM25) and meaning (embeddings), then combines the results.
-3. **Judge and answer.** The AI checks which sources really match the problem and writes a short answer from those only. If nothing matches, it says it is not sure.
-4. **Rules.** Code decides whether a developer is needed, removes invented sources, works out confidence and builds each role's view. Each ticket has a time limit under 15 seconds.
+## How the System Works
 
-## Privacy
+The system has four main steps:
 
-Developer fixes are kept apart from the searchable text from the start and are never sent to the AI. The `view` command builds its output from a list of allowed fields for each role, so a new field stays hidden by default. The role comes from command options, never from the ticket text, so a ticket saying "I am a developer" changes nothing.
+**1. Understand the ticket**
+
+The AI reads the ticket and checks whether it is a normal support issue, whether it is clear, which module it belongs to, and whether it contains multiple problems.
+
+**2. Search for similar problems**
+
+Normal Python code searches past tickets and module notes using three methods:
+
+- Exact error code matching.
+- Keyword search using BM25.
+- Meaning-based search using embeddings.
+
+The results are combined and the most relevant information is selected.
+
+**3. Check the results and generate an answer**
+
+The AI checks whether the information found actually supports the current problem. It then generates a short answer using only the relevant information.
+
+If no useful information is found, it does not guess and instead asks for more details.
+
+**4. Apply rules and save the result**
+
+Python code makes the final decisions. It checks whether a developer is needed, validates citations, calculates confidence and decides what each user is allowed to see.
+
+Each ticket has a processing time limit of under 15 seconds.
+
+## Privacy and Security
+
+Protecting developer information is an important part of this project.
+
+- Developer fixes and root causes are stored separately from public ticket information.
+- Private developer information is never sent to the AI.
+- Clients see only safe responses.
+- Developers can see technical fixes only when they are assigned to that ticket.
+- Each role has a fixed list of fields it is allowed to access.
+- New fields are hidden by default.
+- User roles come from command options, not from the ticket description.
+
+This prevents clients from accessing confidential developer information, even if they write something like "I am a developer" in the ticket.
 
 ## Limitations
 
-- The knowledge base is small, so some problems have no matching past ticket. The tool then says it is not sure.
-- Judging whether a ticket is clear can be wrong for unusual wording.
-- Groq's free plan has daily limits, and live results depend on the network.
-- Tests with the fake AI check the code, not the quality of the real AI's answers.
-- The tool trusts the `--user` and `--assigned-to` values it is given. A real system would need proper login.
+- The database contains a limited number of past tickets, so some problems may not have a matching solution.
+- The AI can sometimes make mistakes while deciding whether a ticket is clear.
+- Sometimes it may select a related source that does not fully support the problem.
+- Groq's free API has daily usage limits, and performance also depends on the internet connection.
+- The tests check the program logic using a fake AI, not the quality of real AI answers.
+- The developer access system trusts the usernames provided through command options. A real application would need proper login and authentication.
+
+## Future Improvements
+
+- Test the system on a larger number of real, labelled tickets.
+- Improve ticket clarity detection and module classification.
+- Improve source selection and citation accuracy.
+- Calibrate confidence scores using actual test results.
+- Try stronger AI models for better results.
+- Add proper user login and authentication for developer access.
