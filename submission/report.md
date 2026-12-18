@@ -91,6 +91,14 @@ Only the assigned developer can access the developer fix details.
 
 Also, the role comes from the command-line options and not from the ticket text. So, even if someone writes "I am a developer" inside the ticket, it does not change their role or give them access to confidential information.
 
+## Techniques and Why
+| **Technique** | **Simpler option** | **Why I chose it** |
+|---|---|---|
+| Combined search (error codes, BM25 and embeddings) | Only keyword search or error-code matching | I chose BM25 because it finds matching words, while embeddings help find semantically related problems, not just exact code matches. |
+| AI-based source checking | Trust any past ticket with the same error code | The same error code can appear in different tickets or different situations. AI checks whether the source actually supports the current ticket's problem. |
+| Rule-based decisions | Let AI make all the important decisions | AI will not make any important decisions. Developer fixes and routing rules are handled only by code. AI cannot invent developer fixes or change routing rules. |
+| Separate private data and role-based access | Remove sensitive information only when showing the result | Private information is not sent to AI, and each role can see only the fields it is allowed to access. |
+| Two short AI calls with a small model | One large AI call with a bigger model | It keeps the system simple and handles different tasks separately. |
 
 
 ##  Results
